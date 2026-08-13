@@ -40,6 +40,30 @@ def model_padded(tmp_path_factory):
     return model_path
 
 
+@pytest.fixture(scope="session")
+def model_special(tmp_path_factory):
+    model_path = make_picollama(
+        tmp_path_factory.mktemp("model_special"), vocab_size=65
+    )
+    tokenizer = make_tokenizer(vocab_size=64, added_tokens=[])
+    tokenizer.add_special_tokens(
+        {
+            "additional_special_tokens": [
+                tokenizers.AddedToken(
+                    "<|existing_special|>",
+                    single_word=True,
+                    lstrip=True,
+                    rstrip=True,
+                    normalized=False,
+                    special=True,
+                )
+            ]
+        }
+    )
+    tokenizer.save_pretrained(model_path)
+    return model_path
+
+
 def make_tokenizer(
     vocab_size: int, added_tokens: List[Union[str, tokenizers.AddedToken]]
 ) -> PreTrainedTokenizerBase:
@@ -226,6 +250,81 @@ class TestTokenizerMerges:
             ), "Token _tok_11 should be from model_base"
 
         run_and_check_merge(config, validate=_check_embed)
+
+    def test_existing_configured_token_preserves_metadata(
+        self, model_special: str
+    ):
+        token = "<|existing_special|>"
+        config = self.make_config(
+            [model_special],
+            base_model=model_special,
+            merge_method="linear",
+            tokenizer_config=TokenizerConfig(
+                source=model_special,
+                tokens={token: {"source": model_special, "force": True}},
+            ),
+        )
+
+        def _check_token_metadata(model_path: str):
+            source_tokenizer = LlamaTokenizerFast.from_pretrained(model_special)
+            tokenizer = LlamaTokenizerFast.from_pretrained(model_path)
+            token_id = tokenizer.convert_tokens_to_ids(token)
+            token_info = tokenizer.added_tokens_decoder[token_id]
+
+            assert len(tokenizer.get_vocab()) == 65
+            assert token_id == source_tokenizer.convert_tokens_to_ids(token)
+            assert tokenizer.encode(token, add_special_tokens=False) == [token_id]
+            assert token_id in tokenizer.all_special_ids
+            assert tokenizer.decode([token_id], skip_special_tokens=False) == token
+            assert tokenizer.decode([token_id], skip_special_tokens=True) == ""
+            assert token_info.content == token
+            assert token_info.single_word is True
+            assert token_info.lstrip is True
+            assert token_info.rstrip is True
+            assert token_info.normalized is False
+            assert token_info.special is True
+
+        run_and_check_merge(config, validate=_check_token_metadata)
+
+    def test_missing_configured_token_is_added_once(self, model_base: str):
+        token = "<|new_configured_token|>"
+        config = self.make_config(
+            [model_base],
+            base_model=model_base,
+            merge_method="linear",
+            tokenizer_config=TokenizerConfig(
+                source=model_base,
+                tokens={
+                    token: {
+                        "source": {
+                            "kind": "model_token",
+                            "model": model_base,
+                            "token": "_tok_10",
+                        },
+                        "force": True,
+                    }
+                },
+            ),
+        )
+
+        def _check_added_once(model_path: str):
+            tokenizer = LlamaTokenizerFast.from_pretrained(model_path)
+            token_id = tokenizer.convert_tokens_to_ids(token)
+            matching_added_tokens = [
+                info
+                for info in tokenizer.added_tokens_decoder.values()
+                if info.content == token
+            ]
+
+            assert len(tokenizer.get_vocab()) == 65
+            assert token_id == 64
+            assert tokenizer.encode(token, add_special_tokens=False) == [token_id]
+            assert len(matching_added_tokens) == 1
+            assert matching_added_tokens[0].normalized is True
+            assert matching_added_tokens[0].special is False
+            assert tokenizer.decode([token_id], skip_special_tokens=True) == token
+
+        run_and_check_merge(config, validate=_check_added_once)
 
     def test_model_token_id(self, model_base: str, model_chatml: str):
         config = self.make_config(
